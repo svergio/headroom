@@ -6121,7 +6121,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             return payload
 
     @app.get("/stats")
-    async def stats(request: Request, cached: bool = False):
+    async def stats(request: Request, cached: bool = False, tenant_id: str | None = None):
         """Get comprehensive proxy statistics.
 
         This is the main stats endpoint - it aggregates data from all subsystems:
@@ -6144,6 +6144,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         proxy token check. Other network callers still get the aggregate
         counters but never the per-request metadata.
         """
+        if tenant_id:
+            from headroom.curly_tenants import _store
+
+            slice_ = _store().snapshot(tenant_id)
+            if slice_ is None:
+                raise HTTPException(status_code=404, detail="tenant not found")
+            return slice_
+
         include_sensitive = _request_can_view_stats_metadata(
             request,
             trusted_dashboard_client_cidrs,
@@ -6895,6 +6903,22 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # Register last so this raw ASGI middleware is outermost and covers the
     # complete response body, including responses produced by other middleware.
     app.add_middleware(ActivityMiddleware, proxy=proxy)
+
+    if os.environ.get("HEADROOM_CURLY_TENANTS", "1") not in ("0", "false", "no"):
+        from headroom.curly_tenants import record_from_stats_payload, tenant_resolver
+
+        @app.middleware("http")
+        async def _curly_tenant_bucket_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+            if not request.url.path.startswith("/v1"):
+                return await call_next(request)
+            tenant_id = tenant_resolver().resolve(request.headers.get("authorization"))
+            response = await call_next(request)
+            if tenant_id and response.status_code < 500:
+                try:
+                    record_from_stats_payload(tenant_id, await _build_stats_payload())
+                except Exception:
+                    pass
+            return response
 
     return app
 
